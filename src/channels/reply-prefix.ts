@@ -1,13 +1,17 @@
-import { resolveEffectiveMessagesConfig, resolveIdentityName } from "../agents/identity.js";
-import type { MoltbotConfig } from "../config/config.js";
-import type { GetReplyOptions } from "../auto-reply/types.js";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { resolveAgentIdentity, resolveEffectiveMessagesConfig } from "../agents/identity.js";
+import type { GetReplyOptions } from "../auto-reply/get-reply-options.types.js";
 import {
   extractShortModelName,
   type ResponsePrefixContext,
 } from "../auto-reply/reply/response-prefix-template.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
 
 type ModelSelectionContext = Parameters<NonNullable<GetReplyOptions["onModelSelected"]>>[0];
 
+/**
+ * Mutable response-prefix state shared between reply setup and model selection callbacks.
+ */
 export type ReplyPrefixContextBundle = {
   prefixContext: ResponsePrefixContext;
   responsePrefix?: string;
@@ -15,13 +19,20 @@ export type ReplyPrefixContextBundle = {
   onModelSelected: (ctx: ModelSelectionContext) => void;
 };
 
+export type ReplyPrefixOptions = Pick<
+  ReplyPrefixContextBundle,
+  "responsePrefix" | "responsePrefixContextProvider" | "onModelSelected"
+>;
+
 export function createReplyPrefixContext(params: {
-  cfg: MoltbotConfig;
+  cfg: OpenClawConfig;
   agentId: string;
+  channel?: string;
+  accountId?: string;
 }): ReplyPrefixContextBundle {
   const { cfg, agentId } = params;
   const prefixContext: ResponsePrefixContext = {
-    identityName: resolveIdentityName(cfg, agentId),
+    identityName: normalizeOptionalString(resolveAgentIdentity(cfg, agentId)?.name),
   };
 
   const onModelSelected = (ctx: ModelSelectionContext) => {
@@ -34,8 +45,18 @@ export function createReplyPrefixContext(params: {
 
   return {
     prefixContext,
-    responsePrefix: resolveEffectiveMessagesConfig(cfg, agentId).responsePrefix,
+    responsePrefix: resolveEffectiveMessagesConfig(cfg, agentId, {
+      channel: params.channel,
+      accountId: params.accountId,
+    }).responsePrefix,
     responsePrefixContextProvider: () => prefixContext,
     onModelSelected,
   };
+}
+
+export function createReplyPrefixOptions(
+  params: Parameters<typeof createReplyPrefixContext>[0],
+): ReplyPrefixOptions {
+  const { prefixContext: _prefixContext, ...options } = createReplyPrefixContext(params);
+  return options;
 }

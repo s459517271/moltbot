@@ -1,82 +1,246 @@
-import { stopBrowserBridgeServer } from "../../browser/bridge-server.js";
+/**
+ * Sandbox registry pruning.
+ *
+ * Removes stale runtime containers and browser bridges on a best-effort schedule.
+ */
+import { getRuntimeConfig } from "../../config/config.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { observeDiagnosticsTimelinePhases } from "../../infra/diagnostics-timeline.js";
+import { formatErrorMessage } from "../../infra/errors.js";
 import { defaultRuntime } from "../../runtime.js";
-import { BROWSER_BRIDGES } from "./browser-bridges.js";
-import { dockerContainerState, execDocker } from "./docker.js";
+import type { WorkspaceStateGuard } from "../workspace-state-store.worker-contract.js";
+import { getSandboxBackendManager, usesSandboxRuntimeReservations } from "./backend.js";
+import { stopCachedBrowserBridgesForContainer } from "./browser-bridges.js";
+import { resolveSandboxConfigForAgent } from "./config.js";
+import { dockerSandboxBackendManager } from "./docker-backend.js";
 import {
+  maybeRunSandboxRegistryHousekeeping,
+  startSandboxRegistryHousekeeping,
+  withSandboxRuntimePrune,
+} from "./registry-lifecycle.js";
+import {
+  assertSandboxRegistryRetirementCurrent,
   readBrowserRegistry,
   readRegistry,
-  removeBrowserRegistryEntry,
-  removeRegistryEntry,
+  removeSandboxRegistryGeneration,
+  removeSandboxRegistryRuntime,
+  withSandboxRegistryEntryLock,
+  type SandboxRegistryEntry,
 } from "./registry.js";
-import type { SandboxConfig } from "./types.js";
+import { shouldPruneSandboxRegistryEntry, type SandboxRegistryPrune } from "./registry.kernel.js";
+import { resolveSandboxAgentId } from "./shared.js";
+import { captureSandboxStateOwner } from "./state-owner.js";
 
-let lastPruneAtMs = 0;
-
-async function pruneSandboxContainers(cfg: SandboxConfig) {
+/** Removes expired registry entries and their backing runtime resources. */
+async function pruneSandboxRegistryEntries<TEntry extends SandboxRegistryEntry>(params: {
+  config: OpenClawConfig;
+  assertCurrent?: () => void;
+  entries: TEntry[];
+  remove: (
+    entry: TEntry,
+    prune: SandboxRegistryPrune,
+    assertPruneCurrent: () => void,
+  ) => Promise<void>;
+}) {
+  using phases = observeDiagnosticsTimelinePhases("attempt.setup.sandbox.prune.registry_read");
   const now = Date.now();
-  const idleHours = cfg.prune.idleHours;
-  const maxAgeDays = cfg.prune.maxAgeDays;
-  if (idleHours === 0 && maxAgeDays === 0) return;
-  const registry = await readRegistry();
-  for (const entry of registry.entries) {
-    const idleMs = now - entry.lastUsedAtMs;
-    const ageMs = now - entry.createdAtMs;
-    if (
-      (idleHours > 0 && idleMs > idleHours * 60 * 60 * 1000) ||
-      (maxAgeDays > 0 && ageMs > maxAgeDays * 24 * 60 * 60 * 1000)
-    ) {
-      try {
-        await execDocker(["rm", "-f", entry.containerName], {
-          allowFailure: true,
-        });
-      } catch {
-        // ignore prune failures
-      } finally {
-        await removeRegistryEntry(entry.containerName);
-      }
+  params.assertCurrent?.();
+  for (const entry of params.entries) {
+    const prune = {
+      ...(entry.sessionKey.startsWith("worktree-dependencies:")
+        ? { idleHours: 0, maxAgeDays: 0 }
+        : resolveSandboxConfigForAgent(params.config, resolveSandboxAgentId(entry.sessionKey))
+            .prune),
+      now,
+    };
+    if (!shouldPruneSandboxRegistryEntry(entry, prune)) {
+      continue;
+    }
+    try {
+      phases.mark("attempt.setup.sandbox.prune.retire");
+      await withSandboxRuntimePrune(entry, (assertPruneCurrent) =>
+        params.remove(entry, prune, assertPruneCurrent),
+      );
+      params.assertCurrent?.();
+    } catch (error) {
+      params.assertCurrent?.();
+      const message =
+        error instanceof Error
+          ? error.message
+          : typeof error === "string"
+            ? error
+            : JSON.stringify(error);
+      defaultRuntime.error?.(
+        `Sandbox prune failed to remove ${entry.containerName}: ${message ?? "unknown error"}`,
+      );
     }
   }
 }
 
-async function pruneSandboxBrowsers(cfg: SandboxConfig) {
-  const now = Date.now();
-  const idleHours = cfg.prune.idleHours;
-  const maxAgeDays = cfg.prune.maxAgeDays;
-  if (idleHours === 0 && maxAgeDays === 0) return;
-  const registry = await readBrowserRegistry();
-  for (const entry of registry.entries) {
-    const idleMs = now - entry.lastUsedAtMs;
-    const ageMs = now - entry.createdAtMs;
-    if (
-      (idleHours > 0 && idleMs > idleHours * 60 * 60 * 1000) ||
-      (maxAgeDays > 0 && ageMs > maxAgeDays * 24 * 60 * 60 * 1000)
-    ) {
-      try {
-        await execDocker(["rm", "-f", entry.containerName], {
-          allowFailure: true,
-        });
-      } catch {
-        // ignore prune failures
-      } finally {
-        await removeBrowserRegistryEntry(entry.containerName);
-        const bridge = BROWSER_BRIDGES.get(entry.sessionKey);
-        if (bridge?.containerName === entry.containerName) {
-          await stopBrowserBridgeServer(bridge.bridge.server).catch(() => undefined);
-          BROWSER_BRIDGES.delete(entry.sessionKey);
+/** Prunes ordinary sandbox runtime containers from the configured backend manager. */
+async function pruneSandboxContainers(
+  config: OpenClawConfig,
+  guard: WorkspaceStateGuard,
+  entries: SandboxRegistryEntry[],
+) {
+  const assertCurrent = guard.beforeLegacyApply;
+  await pruneSandboxRegistryEntries({
+    config,
+    assertCurrent,
+    entries,
+    remove: (entry, prune, assertPruneCurrent) => {
+      const assertRemovalCurrent = () => {
+        assertCurrent?.();
+        assertPruneCurrent();
+      };
+      if (entry.sessionKey.startsWith("worktree-dependencies:")) {
+        return import("./dependency-template.js").then(({ retireSandboxDependencyBuilder }) =>
+          retireSandboxDependencyBuilder(entry, assertRemovalCurrent, true),
+        );
+      }
+      return removeSandboxRegistryRuntime(
+        entry,
+        async (current) => {
+          using _ = observeDiagnosticsTimelinePhases("attempt.setup.sandbox.prune.backend_remove");
+          const backendId = current.backendId ?? "docker";
+          const manager = getSandboxBackendManager(backendId);
+          if (!manager) {
+            throw new Error(
+              `Sandbox backend "${backendId}" is unavailable; enable its plugin before removing this runtime.`,
+            );
+          }
+          assertRemovalCurrent();
+          await manager.removeRuntime({
+            entry: current,
+            config,
+            agentId: resolveSandboxAgentId(current.sessionKey),
+          });
+          assertRemovalCurrent();
+        },
+        {
+          reserveRuntime: usesSandboxRuntimeReservations(entry.backendId ?? "docker"),
+          prune,
+          guard: { ...guard, beforeLegacyApply: assertRemovalCurrent },
+          preservePersistentExecs: true,
+        },
+      );
+    },
+  });
+}
+
+/** Prunes browser bridge containers and closes matching in-process bridge servers. */
+async function pruneSandboxBrowsers(config: OpenClawConfig, assertCurrent?: () => void) {
+  await pruneSandboxRegistryEntries({
+    config,
+    assertCurrent,
+    entries: (await readBrowserRegistry()).entries,
+    remove: async (entry, prune, assertPruneCurrent) => {
+      const assertRemovalCurrent = () => {
+        assertCurrent?.();
+        assertPruneCurrent();
+      };
+      using phases = observeDiagnosticsTimelinePhases("attempt.setup.sandbox.prune.browser_lock");
+      await withSandboxRegistryEntryLock({ ...entry, backendId: "docker" }, async () => {
+        phases.mark("attempt.setup.sandbox.prune.browser_read");
+        assertRemovalCurrent();
+        const current = (await readBrowserRegistry()).entries.find(
+          (candidate) => candidate.containerName === entry.containerName,
+        );
+        assertRemovalCurrent();
+        if (!current || !shouldPruneSandboxRegistryEntry(current, prune)) {
+          return;
         }
-      }
-    }
-  }
+        try {
+          phases.mark("attempt.setup.sandbox.prune.browser_authority");
+          assertSandboxRegistryRetirementCurrent("browser", entry);
+        } catch {
+          return;
+        }
+        phases.mark("attempt.setup.sandbox.prune.browser_bridge_stop");
+        await stopCachedBrowserBridgesForContainer(current.containerName, assertRemovalCurrent);
+        assertRemovalCurrent();
+        phases.mark("attempt.setup.sandbox.prune.browser_remove");
+        await dockerSandboxBackendManager.removeRuntime({
+          entry: {
+            ...current,
+            backendId: "docker",
+            runtimeLabel: current.containerName,
+            configLabelKind: "Image",
+          },
+          config,
+          agentId: resolveSandboxAgentId(current.sessionKey),
+        });
+        assertRemovalCurrent();
+        phases.mark("attempt.setup.sandbox.prune.browser_registry_remove");
+        await removeSandboxRegistryGeneration("browser", current, assertRemovalCurrent);
+        assertRemovalCurrent();
+      });
+    },
+  });
 }
 
-export async function maybePruneSandboxes(cfg: SandboxConfig) {
-  const now = Date.now();
-  if (now - lastPruneAtMs < 5 * 60 * 1000) return;
-  lastPruneAtMs = now;
+/** Coalesced housekeeping belongs to the state owner, not the requesting turn. */
+export async function runSandboxPrune(assertHost: () => void): Promise<void> {
+  assertHost();
+  const assertLiveHost = await captureSandboxStateOwner();
+  const assertCurrent = () => {
+    assertHost();
+    assertLiveHost();
+  };
+  assertCurrent();
+  await pruneSandboxes(undefined, assertCurrent, assertCurrent);
+}
+
+export function scheduleSandboxPrune(assertHost: () => void, request = false): void {
+  startSandboxRegistryHousekeeping(
+    () => runSandboxPrune(assertHost),
+    (error) => defaultRuntime.error?.(`Sandbox prune failed: ${formatErrorMessage(error)}`),
+    undefined,
+    request,
+  );
+}
+
+export async function maybePruneSandboxes(
+  config?: OpenClawConfig,
+  assertCurrent?: () => void,
+  assertHost?: () => void,
+) {
+  assertCurrent?.();
+  return maybeRunSandboxRegistryHousekeeping(() =>
+    pruneSandboxes(config, assertCurrent, assertHost),
+  );
+}
+
+async function pruneSandboxes(
+  config?: OpenClawConfig,
+  assertCurrent?: () => void,
+  assertHost?: () => void,
+) {
+  using phases = observeDiagnosticsTimelinePhases("attempt.setup.sandbox.prune.import");
   try {
-    await pruneSandboxContainers(cfg);
-    await pruneSandboxBrowsers(cfg);
+    const currentConfig = config ?? getRuntimeConfig();
+    const { recoverSandboxPersistentExecOrphans } = await import("./persistent-exec.js");
+    const { entries } = await readRegistry();
+    try {
+      phases.mark("attempt.setup.sandbox.prune.orphan_recovery");
+      await recoverSandboxPersistentExecOrphans(entries);
+    } catch (error) {
+      defaultRuntime.error?.(
+        `Sandbox stream allocation cleanup failed: ${formatErrorMessage(error)}`,
+      );
+    }
+    phases.mark("attempt.setup.sandbox.prune.containers");
+    await pruneSandboxContainers(
+      currentConfig,
+      { assertHost, beforeLegacyApply: assertCurrent },
+      entries,
+    );
+    assertCurrent?.();
+    phases.mark("attempt.setup.sandbox.prune.browsers");
+    await pruneSandboxBrowsers(currentConfig, assertCurrent);
+    assertCurrent?.();
   } catch (error) {
+    assertCurrent?.();
     const message =
       error instanceof Error
         ? error.message
@@ -84,12 +248,5 @@ export async function maybePruneSandboxes(cfg: SandboxConfig) {
           ? error
           : JSON.stringify(error);
     defaultRuntime.error?.(`Sandbox prune failed: ${message ?? "unknown error"}`);
-  }
-}
-
-export async function ensureDockerContainerIsRunning(containerName: string) {
-  const state = await dockerContainerState(containerName);
-  if (state.exists && !state.running) {
-    await execDocker(["start", containerName]);
   }
 }

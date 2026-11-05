@@ -1,9 +1,16 @@
 {
-  "name": "@moltbot/llm-task",
-  "version": "2026.1.27-beta.1",
+  "name": "@openclaw/llm-task",
+  "version": "2026.11.1",
+  "private": true,
+  "description": "OpenClaw JSON-only LLM task plugin",
   "type": "module",
-  "description": "Moltbot JSON-only LLM task plugin",
-  "moltbot": {
+  "dependencies": {
+    "typebox": "1.4.3"
+  },
+  "devDependencies": {
+    "@openclaw/plugin-sdk": "workspace:*"
+  },
+  "openclaw": {
     "extensions": [
       "./index.ts"
     ]
